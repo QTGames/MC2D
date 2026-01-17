@@ -8,7 +8,7 @@
 #include <iostream>
 
 // ==========================================
-// PerlinNoise 实现 (保持不变)
+// PerlinNoise Implementation (unchanged)
 // ==========================================
 PerlinNoise::PerlinNoise(unsigned int seed) {
     p.resize(512);
@@ -57,7 +57,7 @@ double PerlinNoise::octaveNoise(double x, double y, int octaves, double persiste
 }
 
 // ==========================================
-// World 实现
+// World Implementation
 // ==========================================
 World::World() {
     mapData.resize(MAP_WIDTH * MAP_HEIGHT, AIR);
@@ -72,7 +72,25 @@ uint8_t World::GetBlock(int x, int y) const {
 uint8_t World::SetBlock(int x, int y, uint8_t t) {
     if (x >= 0 && x < MAP_WIDTH && y >= 0 && y < MAP_HEIGHT) {
         uint8_t old = mapData[y * MAP_WIDTH + x];
+
+        // If old block has TileEntity, trigger OnBreak
+        if (old != AIR && old != t) {
+            Block* oldBlock = BlockRegistry::Get().GetBlock(old);
+            if (oldBlock) {
+                oldBlock->OnBreak(*this, x, y);
+            }
+        }
+
         mapData[y * MAP_WIDTH + x] = t;
+
+        // If new block needs TileEntity, trigger OnPlace
+        if (t != AIR && t != old) {
+            Block* newBlock = BlockRegistry::Get().GetBlock(t);
+            if (newBlock) {
+                newBlock->OnPlace(*this, x, y);
+            }
+        }
+
         return old;
     }
     return AIR;
@@ -97,10 +115,54 @@ bool World::IsSolid(int x, int y) const {
     if (y >= MAP_HEIGHT) return false;
 
     uint8_t b = GetBlock(x, y);
-    if (b == AIR || b == FLOWER) return false;
-    return true;
+    Block* block = BlockRegistry::Get().GetBlock(b);
+    if (block) {
+        return block->solid;
+    }
+    return b != AIR && b != FLOWER;
 }
 
+// ==========================================
+// TileEntity Operations Implementation
+// ==========================================
+TileEntity* World::GetTileEntity(int x, int y) {
+    auto key = std::make_pair(x, y);
+    auto it = tileEntities.find(key);
+    if (it != tileEntities.end()) {
+        return it->second.get();
+    }
+    return nullptr;
+}
+
+void World::SetTileEntity(int x, int y, std::shared_ptr<TileEntity> te) {
+    auto key = std::make_pair(x, y);
+    tileEntities[key] = te;
+}
+
+void World::RemoveTileEntity(int x, int y) {
+    auto key = std::make_pair(x, y);
+    tileEntities.erase(key);
+}
+
+void World::CreateChestTileEntity(int x, int y) {
+    auto chest = std::make_shared<ChestTileEntity>(x, y);
+    SetTileEntity(x, y, chest);
+}
+
+Container* World::GetChestContainer(int x, int y) {
+    TileEntity* te = GetTileEntity(x, y);
+    if (te) {
+        ChestTileEntity* chest = dynamic_cast<ChestTileEntity*>(te);
+        if (chest) {
+            return static_cast<Container*>(chest);
+        }
+    }
+    return nullptr;
+}
+
+// ==========================================
+// Arrow Related
+// ==========================================
 void World::AddStuckArrow(int gridX, int gridY, Arrow* arrow) {
     stuckArrowsMap[{gridX, gridY}].push_back(arrow);
 }
@@ -119,162 +181,145 @@ void World::NotifyBlockBroken(int gridX, int gridY) {
     }
 }
 
+// ==========================================
+// Pending Loot System Implementation
+// ==========================================
+void World::AddPendingLoot(float x, float y, uint8_t blockID, int count, float velX, float velY) {
+    pendingLoots.push_back(PendingLoot(x, y, blockID, count, velX, velY));
+}
+
+std::vector<PendingLoot>& World::GetPendingLoots() {
+    return pendingLoots;
+}
+
+void World::ClearPendingLoots() {
+    pendingLoots.clear();
+}
+
 // --------------------------------------------------------------------------------
-// [新] 辅助函数：线性插值 (Lerp)
+// Helper function: Linear Interpolation (Lerp)
 // --------------------------------------------------------------------------------
 double Lerp(double a, double b, double t) {
     return a + t * (b - a);
 }
 
 // --------------------------------------------------------------------------------
-// [核心重构] 地形生成算法
+// [Core Refactor] Terrain Generation Algorithm
 // --------------------------------------------------------------------------------
 void World::Generate() {
     srand((unsigned)time(0));
     unsigned int seed = (unsigned int)time(0);
     PerlinNoise pn(seed);
-    PerlinNoise cavePn(seed + 123); // 洞穴使用不同的种子
+    PerlinNoise cavePn(seed + 123);
 
     // ==========================================
-    // 1. 基础参数定义
+    // 1. Basic Parameter Definition
     // ==========================================
-    // 生物群系枚举 (仅在此函数内部使用)
     enum BiomeType { BIOME_FOREST, BIOME_DESERT, BIOME_SNOW, BIOME_ABYSS_EDGE };
 
-    // 深渊的位置 (地图右侧 80% 处)
     int abyssCenter = (int)(MAP_WIDTH * 0.85);
     int abyssWidth = 60;
-
-    // 海平面 (用于判断哪里填水/沙子等，虽然现在没有水)
     int seaLevel = 80;
 
     for (int x = 0; x < MAP_WIDTH; x++) {
 
         // ==========================================
-        // 2. 决定生物群系 (1D 噪声)
+        // 2. Determine Biome (1D Noise)
         // ==========================================
-        // 使用极低频噪声生成温度/湿度图 (-1.0 到 1.0)
         double biomeNoise = pn.noise(x * 0.0015, 0.0, 0.0);
 
         BiomeType currentBiome = BIOME_FOREST;
-        if (biomeNoise < -0.2) currentBiome = BIOME_SNOW;     // 冷
-        else if (biomeNoise > 0.4) currentBiome = BIOME_DESERT; // 热
-
-        // 强制深渊区域
-        if (abs(x - abyssCenter) < abyssWidth * 2) {
-            // 深渊边缘不做特殊群系变色，保持原貌，但地形会受影响
-        }
+        if (biomeNoise < -0.2) currentBiome = BIOME_SNOW;
+        else if (biomeNoise > 0.4) currentBiome = BIOME_DESERT;
 
         // ==========================================
-        // 3. 计算地表高度 (Height Map)
+        // 3. Calculate Surface Height (Height Map)
         // ==========================================
         double baseHeight = 100.0;
         double heightModifier = 0.0;
 
         if (currentBiome == BIOME_DESERT) {
-            // 沙漠：平坦，起伏小 (低频，低振幅)
             double dunes = pn.octaveNoise(x * 0.015, 0, 2, 0.5) * 15.0;
             double macro = pn.noise(x * 0.002, 10) * 10.0;
-            heightModifier = dunes + macro - 10.0; // 沙漠通常地势较低
+            heightModifier = dunes + macro - 10.0;
         }
         else if (currentBiome == BIOME_SNOW) {
-            // 雪山：险峻，起伏巨大 (高频，极高振幅)
-            double peaks = pn.octaveNoise(x * 0.02, 0, 5, 0.6) * 70.0; // 5阶噪声，细节多
+            double peaks = pn.octaveNoise(x * 0.02, 0, 5, 0.6) * 70.0;
             double macro = pn.noise(x * 0.005, 100) * 40.0;
-            heightModifier = peaks + macro + 40.0; // 雪山地势高
+            heightModifier = peaks + macro + 40.0;
         }
         else {
-            // 森林：平缓丘陵 (默认)
             double hills = pn.octaveNoise(x * 0.01, 0, 3, 0.5) * 25.0;
             double macro = pn.noise(x * 0.003, 50) * 20.0;
             heightModifier = hills + macro;
         }
 
-        // --- 深渊地形修正 ---
-        // 使用 Cosine 函数制造一个巨大的平滑漏斗
+        // --- Abyss terrain correction ---
         if (abs(x - abyssCenter) < abyssWidth) {
             double dist = (double)abs(x - abyssCenter);
-            double normalizedDist = dist / abyssWidth; // 0 (中心) 到 1 (边缘)
-
-            // 漏斗形状：中心极深，边缘平滑过渡
+            double normalizedDist = dist / abyssWidth;
             double depth = pow(1.0 - normalizedDist, 3.0) * 200.0;
             heightModifier -= depth;
         }
 
         int groundY = (int)(baseHeight + heightModifier);
-        // 限制高度防止越界
         if (groundY < 10) groundY = 10;
         if (groundY >= MAP_HEIGHT - 10) groundY = MAP_HEIGHT - 10;
 
         // ==========================================
-        // 4. 填充方块 (Vertical Fill)
+        // 4. Fill Blocks (Vertical Fill)
         // ==========================================
-
-        // 先铺设基岩
-        SetBlock(x, 0, BEDROCK);
-        SetBlock(x, 1, BEDROCK);
+        mapData[0 * MAP_WIDTH + x] = BEDROCK;
+        mapData[1 * MAP_WIDTH + x] = BEDROCK;
 
         for (int y = 2; y <= groundY; y++) {
-            uint8_t block = STONE; // 默认为石头
-
-            // --- 地层逻辑 ---
+            uint8_t block = STONE;
             int depthFromSurface = groundY - y;
 
             if (depthFromSurface == 0) {
-                // 表层方块
                 if (currentBiome == BIOME_DESERT) block = SAND;
                 else if (currentBiome == BIOME_SNOW) block = SNOW;
                 else block = GRASS;
             }
             else if (depthFromSurface < 6) {
-                // 浅层方块
-                if (currentBiome == BIOME_DESERT) block = SAND; // 沙漠浅层也是沙
-                else if (currentBiome == BIOME_SNOW) block = SNOW; // 雪山浅层是雪
+                if (currentBiome == BIOME_DESERT) block = SAND;
+                else if (currentBiome == BIOME_SNOW) block = SNOW;
                 else block = DIRT;
             }
             else {
-                // 深层方块 (石头)
                 block = STONE;
             }
 
-            // --- 洞穴生成 (Cave Generation) ---
-            // 避开深渊中心，不要让洞穴破坏深渊的垂直感
+            // --- Cave Generation ---
             bool inAbyssGap = (abs(x - abyssCenter) < 20);
 
             if (!inAbyssGap) {
-                // 1. 面条洞穴 (Perlin Worms - using threshold)
-                // 频率 0.04 比较适合形成蜿蜒的隧道
                 double caveVal = cavePn.octaveNoise(x * 0.04, y * 0.04, 2, 0.5);
-
-                // 2. 奶酪洞穴 (Large pockets)
                 double pocketVal = cavePn.noise(x * 0.015, y * 0.015, 123.4);
+                double depthRatio = (double)y / MAP_HEIGHT;
+                double threshold = 0.55 - (1.0 - depthRatio) * 0.15;
 
-                // 阈值随深度变化：越深洞越多/越大
-                double depthRatio = (double)y / MAP_HEIGHT; // 0 (底) -> 1 (顶)
-                double threshold = 0.55 - (1.0 - depthRatio) * 0.15; // 底部阈值降低，更容易生成洞
-
-                // 如果噪声值超过阈值，变成空气
                 if (caveVal > threshold || pocketVal > 0.65) {
-                    // 保留地表一定厚度不被挖穿
                     if (depthFromSurface > 8) {
                         block = AIR;
                     }
                 }
             }
 
-            // 最终放置
             if (block != AIR) {
-                SetBlock(x, y, block);
+                // Direct set, avoid triggering OnPlace (not needed during terrain generation)
+                mapData[y * MAP_WIDTH + x] = block;
             }
         }
     }
 
     // ==========================================
-    // 5. 装饰阶段 (Vegetation)
+    // 5. Decoration Phase (Vegetation)
     // ==========================================
-    // 第二遍扫描，放置树木和花草
+    int abyssCenterLocal = (int)(MAP_WIDTH * 0.85);
+    int abyssWidthLocal = 60;
+
     for (int x = 5; x < MAP_WIDTH - 5; x++) {
-        // 找到地表高度
         int surfaceY = -1;
         for (int y = MAP_HEIGHT - 1; y > 0; y--) {
             if (IsSolid(x, y)) {
@@ -286,50 +331,50 @@ void World::Generate() {
         if (surfaceY > 0 && surfaceY < MAP_HEIGHT - 10) {
             uint8_t surfaceBlock = GetBlock(x, surfaceY);
 
-            // 深渊上方不种树
-            if (abs(x - abyssCenter) < abyssWidth) continue;
+            if (abs(x - abyssCenterLocal) < abyssWidthLocal) continue;
 
-            // 随机种树
+            // Random tree planting
             if (rand() % 40 == 0) {
-                // 森林树 (橡木)
                 if (surfaceBlock == GRASS) {
                     int h = 4 + rand() % 3;
-                    for (int i = 1; i <= h; i++) SetBlock(x, surfaceY + i, LOG);
-                    // 树叶
+                    for (int i = 1; i <= h; i++) {
+                        mapData[(surfaceY + i) * MAP_WIDTH + x] = LOG;
+                    }
                     for (int lx = -2; lx <= 2; lx++)
                         for (int ly = h - 2; ly <= h + 1; ly++)
                             if (GetBlock(x + lx, surfaceY + ly) == AIR)
-                                SetBlock(x + lx, surfaceY + ly, LEAVES);
+                                mapData[(surfaceY + ly) * MAP_WIDTH + (x + lx)] = LEAVES;
                 }
-                // 雪松 (只在雪地)
                 else if (surfaceBlock == SNOW) {
-                    int h = 6 + rand() % 4; // 比较高
-                    for (int i = 1; i <= h; i++) SetBlock(x, surfaceY + i, LOG);
-                    // 塔形树叶
+                    int h = 6 + rand() % 4;
+                    for (int i = 1; i <= h; i++) {
+                        mapData[(surfaceY + i) * MAP_WIDTH + x] = LOG;
+                    }
                     for (int i = 1; i < h; i++) {
                         int width = (h - i) / 2 + 1;
                         if (width > 2) width = 2;
                         for (int w = -width; w <= width; w++)
                             if (GetBlock(x + w, surfaceY + i) == AIR)
-                                SetBlock(x + w, surfaceY + i, LEAVES);
+                                mapData[(surfaceY + i) * MAP_WIDTH + (x + w)] = LEAVES;
                     }
                 }
-                // 仙人掌 (沙漠)
                 else if (surfaceBlock == SAND) {
                     int h = 3 + rand() % 3;
-                    for (int i = 1; i <= h; i++) SetBlock(x, surfaceY + i, GRASS); // 用 GRASS 假装仙人掌，或者你有定义 CACTUS? 暂时用GRASS代替绿色
+                    for (int i = 1; i <= h; i++) {
+                        mapData[(surfaceY + i) * MAP_WIDTH + x] = GRASS;
+                    }
                 }
             }
 
-            // 种花 (只在草地)
+            // Plant flowers
             if (surfaceBlock == GRASS && rand() % 15 == 0 && GetBlock(x, surfaceY + 1) == AIR) {
-                SetBlock(x, surfaceY + 1, FLOWER);
+                mapData[(surfaceY + 1) * MAP_WIDTH + x] = FLOWER;
             }
         }
     }
 }
 
-// Explode 函数保持原样...
+// Explode function - now properly handles pending loots from chest destruction
 void World::Explode(Vec2 center, float radius, float force, GameScene& scene) {
     int r = (int)ceil(radius);
     int cx = (int)floor(center.x);
@@ -341,15 +386,21 @@ void World::Explode(Vec2 center, float radius, float force, GameScene& scene) {
             if (dist <= radius) {
                 uint8_t block = GetBlock(x, y);
                 if (block != AIR && block != BEDROCK) {
+                    // SetBlock will trigger OnBreak for chests, which adds pending loots
                     SetBlock(x, y, AIR);
-                    auto loot = std::make_unique<Loot>(Vec2(x + 0.5f, y + 0.5f), block);
-                    Vec2 dir = (loot->pos - center).Normalized();
-                    float blastPower = force * (1.0f - dist / radius);
-                    if (blastPower < 0) blastPower = 0;
 
-                    loot->vel = dir * blastPower;
-                    loot->vel.y += 10.0f;
-                    scene.entities.push_back(std::move(loot));
+                    // For non-chest blocks, create loot directly
+                    // (Chest already adds its own loot via OnBreak)
+                    if (block != CHEST) {
+                        auto loot = std::make_unique<Loot>(Vec2(x + 0.5f, y + 0.5f), block);
+                        Vec2 dir = (loot->pos - center).Normalized();
+                        float blastPower = force * (1.0f - dist / radius);
+                        if (blastPower < 0) blastPower = 0;
+
+                        loot->vel = dir * blastPower;
+                        loot->vel.y += 10.0f;
+                        scene.entities.push_back(std::move(loot));
+                    }
 
                     CheckAndSpawnFallingSand(x, y + 1, *this, scene.entities);
                     NotifyBlockBroken(x, y);
@@ -357,6 +408,25 @@ void World::Explode(Vec2 center, float radius, float force, GameScene& scene) {
             }
         }
     }
+
+    // Process pending loots from chest destruction - apply explosion force
+    std::vector<PendingLoot>& pending = GetPendingLoots();
+    for (auto& pl : pending) {
+        Vec2 lootPos(pl.x, pl.y);
+        float dist = (lootPos - center).Length();
+        Vec2 dir = (lootPos - center).Normalized();
+        float blastPower = force * (1.0f - dist / radius);
+        if (blastPower < 0) blastPower = 0;
+
+        // Apply explosion force on top of existing velocity
+        auto loot = std::make_unique<Loot>(
+            lootPos,
+            pl.blockID,
+            Vec2(dir.x * blastPower + pl.velX, dir.y * blastPower + pl.velY + 10.0f)
+        );
+        scene.entities.push_back(std::move(loot));
+    }
+    ClearPendingLoots();
 
     for (auto& e : scene.entities) {
         if (!e->active) continue;

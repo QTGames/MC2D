@@ -3,28 +3,29 @@
 #include <memory>
 #include <cmath>
 #include <windows.h>
-#include "World.h"   // 包含 World.h
-#include "Blocks.h"  // 包含 Blocks.h 获取 Vec2
+#include "World.h"
+#include "Blocks.h"
 
-// 前向声明
+// Forward declaration
 class Entity;
 
-// [新增] 游戏场景上下文
+// Game scene context
 struct GameScene {
     World& world;
     std::vector<std::unique_ptr<Entity>>& entities;
     float dt;
 };
 
-// 注意：Vec2 和 MouseState 已经移到 Blocks.h，这里不再定义
-
 enum EntityType { ENT_PLAYER, ENT_LOOT, ENT_FALLING_BLOCK, ENT_ARROW, ENT_SLIME };
 
 const float GRAVITY = 60.0f;
 const float PI = 3.14159265f;
 
+// Loot lifetime in seconds - changed from 60 to 30 seconds
+const float LOOT_LIFETIME = 30.0f;
+
 // ==========================================
-// Entity 基类
+// Entity Base Class
 // ==========================================
 class Entity {
 public:
@@ -83,7 +84,7 @@ public:
 };
 
 // ==========================================
-// Arrow 基类
+// Arrow Base Class
 // ==========================================
 class Arrow : public Entity {
 public:
@@ -177,7 +178,6 @@ public:
     }
     void OnHitEntity(GameScene& scene, Entity* target) override {
         Arrow::OnHitEntity(scene, target);
-        // 这里可以加扣血逻辑
     }
 };
 
@@ -233,18 +233,30 @@ public:
     }
 };
 
+// ==========================================
+// Loot Entity - Item drop
+// ==========================================
 class Loot : public Entity {
 public:
     uint8_t blockID;
     float liveTime = 0;
+
+    // Default constructor - random velocity
     Loot(Vec2 p, uint8_t id) : Entity(ENT_LOOT, p, Vec2(0.4f, 0.4f)), blockID(id) {
         vel.x = (rand() % 10 - 5) * 1.0f;
         vel.y = 5.0f;
     }
+
+    // Constructor with custom velocity - for chest drops and explosions
+    Loot(Vec2 p, uint8_t id, Vec2 initialVel) : Entity(ENT_LOOT, p, Vec2(0.4f, 0.4f)), blockID(id) {
+        vel = initialVel;
+    }
+
     void Update(GameScene& scene) override {
         Entity::Update(scene);
         liveTime += scene.dt;
-        if (liveTime > 60.0f) active = false;
+        // Despawn after LOOT_LIFETIME seconds (30 seconds)
+        if (liveTime > LOOT_LIFETIME) active = false;
     }
 };
 
@@ -264,13 +276,13 @@ public:
     }
 };
 
-// [修复] 确保 InventorySlot 在 Player 之前定义
-struct InventorySlot { uint8_t id; int count; };
-
+// ==========================================
+// Player Class
+// ==========================================
 class Player : public Entity {
 public:
     int slot = 0;
-    std::vector<InventorySlot> inv; // 现在编译器认识 InventorySlot 了
+    std::vector<InventorySlot> inv;
     Vec2 camPos;
     int targetX = 0, targetY = 0;
     bool hasTarget = false;
@@ -279,11 +291,15 @@ public:
     float baseSpeed = 80.0f;
     float speedMultiplier = 1.0f;
 
-    Player(Vec2 p) : Entity(ENT_PLAYER, p, Vec2(0.6f, 1.8f)) {
+    // Cursor item for UI drag-drop
+    InventorySlot cursorItem;
+
+    Player(Vec2 p) : Entity(ENT_PLAYER, p, Vec2(0.6f, 1.8f)), cursorItem(AIR, 0) {
         mass = 80.0f;
         inv.push_back({ BOW, 1 });
-        inv.push_back({ ARROW, 64 });
+        inv.push_back({ ARROW, 3 });
         inv.push_back({ EXPLOSIVE_ARROW, 64 });
+        inv.push_back({ CHEST, 10 });  // Give player 10 chests
         uint8_t types[] = { DIRT, STONE, LOG, LEAVES, FLOWER, SAND, SNOW, GRASS, BEDROCK };
         int typeCount = sizeof(types) / sizeof(uint8_t);
         for (int i = 0; i < 97; i++) {
@@ -309,5 +325,14 @@ public:
         if (camPos.y < 30.0f) camPos.y = 30.0f;
         if (camPos.y > 256 - 30.0f) camPos.y = 256 - 30.0f;
         if (camPos.x < 30.0f) camPos.x = 30.0f;
+    }
+
+    // Get currently selected slot
+    InventorySlot& GetSelectedSlot() {
+        if (slot >= 0 && slot < (int)inv.size()) {
+            return inv[slot];
+        }
+        static InventorySlot empty(AIR, 0);
+        return empty;
     }
 };

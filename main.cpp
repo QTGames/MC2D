@@ -1,5 +1,4 @@
-ï»¿#define _CRT_SECURE_NO_WARNINGS
-// [é‡è¦] ç¦ç”¨ Windows min/max å®ï¼Œé˜²æ­¢ä¸ std::min/max å†²çª
+#define _CRT_SECURE_NO_WARNINGS
 #define NOMINMAX 
 
 #include <windows.h>
@@ -12,13 +11,14 @@
 #include "World.h"
 #include "Entities.h" 
 #include "Renderer.h"
-#include "Goods.h" 
+#include "Goods.h"
+#include "Container.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 
 // ==========================================
-// å…¨å±€å˜é‡
+// È«¾Ö±äÁ¿
 // ==========================================
 const int INIT_WINDOW_W = 1280;
 const int INIT_WINDOW_H = 720;
@@ -29,14 +29,155 @@ MouseState g_mouse = { 0 };
 Renderer g_renderer;
 int g_mouseWheelDelta = 0;
 
-// å°„å‡»å†·å´ (è¢« Goods.cpp ä¸­çš„ BowGoods ä½¿ç”¨)
+// Éä»÷ÀäÈ´
 float g_shootCooldown = 0.0f;
 
-// ==========================================
-// è¾…åŠ©é€»è¾‘
-// ==========================================
+// [ĞÂÔö] Ïä×ÓUI×´Ì¬
+bool g_isChestUIOpen = false;
+int g_openedChestX = 0;
+int g_openedChestY = 0;
 
-// åˆå§‹åŒ–å²è±å§† (ä¿æŒä¸å˜)
+// ==========================================
+// [ĞÂÔö] Ïä×ÓUI½»»¥²ÎÊı¼ÆËã
+// ==========================================
+struct ChestUILayout {
+    // Ïä×ÓÇøÓò
+    float chestX, chestY, chestW, chestH;
+    int chestCols, chestRows;
+
+    // Íæ¼Ò±³°üÇøÓò
+    float invX, invY, invW, invH;
+    int invCols, invRows;
+
+    // ¹Ø±Õ°´Å¥
+    float closeBtnX, closeBtnY, closeBtnSize;
+
+    // ²ÛÎ»´óĞ¡
+    float slotSize, gap;
+
+    void Calculate(int screenW, int screenH) {
+        slotSize = 40.0f;
+        gap = 5.0f;
+
+        chestCols = 8;
+        chestRows = 4;
+        chestW = chestCols * (slotSize + gap);
+        chestH = chestRows * (slotSize + gap);
+        chestX = (screenW - chestW) / 2.0f;
+        chestY = screenH / 2.0f + 50.0f;
+
+        invCols = 10;
+        invRows = 4;
+        invW = invCols * (slotSize + gap);
+        invH = invRows * (slotSize + gap);
+        invX = (screenW - invW) / 2.0f;
+        invY = chestY - invH - 60.0f;
+
+        closeBtnSize = 30.0f;
+        closeBtnX = chestX + chestW - 25.0f;
+        closeBtnY = chestY + chestH + 10.0f;
+    }
+
+    // ¼ì²éµã»÷ÊÇ·ñÔÚÏä×Ó²ÛÎ»ÉÏ£¬·µ»Ø²ÛÎ»Ë÷Òı£¬-1±íÊ¾Ã»µãÖĞ
+    int GetChestSlotAt(int mouseX, int mouseY) {
+        if (mouseX < chestX || mouseX > chestX + chestW) return -1;
+        if (mouseY < chestY || mouseY > chestY + chestH) return -1;
+
+        int col = (int)((mouseX - chestX) / (slotSize + gap));
+        int row = chestRows - 1 - (int)((mouseY - chestY) / (slotSize + gap));
+
+        if (col < 0 || col >= chestCols || row < 0 || row >= chestRows) return -1;
+
+        return row * chestCols + col;
+    }
+
+    // ¼ì²éµã»÷ÊÇ·ñÔÚ±³°ü²ÛÎ»ÉÏ£¬·µ»Ø²ÛÎ»Ë÷Òı£¬-1±íÊ¾Ã»µãÖĞ
+    int GetInventorySlotAt(int mouseX, int mouseY) {
+        if (mouseX < invX || mouseX > invX + invW) return -1;
+        if (mouseY < invY || mouseY > invY + invH) return -1;
+
+        int col = (int)((mouseX - invX) / (slotSize + gap));
+        int row = invRows - 1 - (int)((mouseY - invY) / (slotSize + gap));
+
+        if (col < 0 || col >= invCols || row < 0 || row >= invRows) return -1;
+
+        return row * invCols + col;
+    }
+
+    // ¼ì²éÊÇ·ñµã»÷ÁË¹Ø±Õ°´Å¥
+    bool IsCloseButtonAt(int mouseX, int mouseY) {
+        return mouseX >= closeBtnX && mouseX <= closeBtnX + closeBtnSize &&
+            mouseY >= closeBtnY && mouseY <= closeBtnY + closeBtnSize;
+    }
+};
+
+ChestUILayout g_chestLayout;
+
+// ==========================================
+// [ĞÂÔö] ´¦ÀíÏä×ÓUIµã»÷
+// ==========================================
+void HandleChestUIClick(Player& player, Container* chestContainer, int mouseX, int mouseY) {
+    if (!chestContainer) return;
+
+    g_chestLayout.Calculate(g_clientW, g_clientH);
+
+    // ¼ì²é¹Ø±Õ°´Å¥
+    if (g_chestLayout.IsCloseButtonAt(mouseX, mouseY)) {
+        // Èç¹û¹â±êÉÏ»¹ÓĞÎïÆ·£¬·Å»Ø±³°ü
+        if (player.cursorItem.id != AIR && player.cursorItem.count > 0) {
+            // ³¢ÊÔ·Å»Ø±³°ü
+            bool placed = false;
+            for (auto& slot : player.inv) {
+                if (slot.id == player.cursorItem.id) {
+                    slot.count += player.cursorItem.count;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) {
+                for (auto& slot : player.inv) {
+                    if (slot.id == AIR || slot.count == 0) {
+                        slot = player.cursorItem;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            // Èç¹û·Å²»ÏÂ£¬ÎïÆ·¶ªÊ§£¨¼ò»¯´¦Àí£©
+            player.cursorItem = { AIR, 0 };
+        }
+        g_isChestUIOpen = false;
+        return;
+    }
+
+    // ¼ì²éÏä×Ó²ÛÎ»
+    int chestSlot = g_chestLayout.GetChestSlotAt(mouseX, mouseY);
+    if (chestSlot >= 0 && chestSlot < chestContainer->capacity) {
+        InventorySlot& targetSlot = chestContainer->GetSlot(chestSlot);
+
+        // ½»»»¹â±êÎïÆ·ºÍ²ÛÎ»ÎïÆ·
+        InventorySlot temp = player.cursorItem;
+        player.cursorItem = targetSlot;
+        targetSlot = temp;
+        return;
+    }
+
+    // ¼ì²é±³°ü²ÛÎ»
+    int invSlot = g_chestLayout.GetInventorySlotAt(mouseX, mouseY);
+    if (invSlot >= 0 && invSlot < (int)player.inv.size()) {
+        InventorySlot& targetSlot = player.inv[invSlot];
+
+        // ½»»»¹â±êÎïÆ·ºÍ²ÛÎ»ÎïÆ·
+        InventorySlot temp = player.cursorItem;
+        player.cursorItem = targetSlot;
+        targetSlot = temp;
+        return;
+    }
+}
+
+// ==========================================
+// ³õÊ¼»¯Ê·À³Ä·
+// ==========================================
 void SpawnSlimes(World& w, std::vector<std::unique_ptr<Entity>>& ents) {
     for (int x = 20; x < MAP_WIDTH - 20; x += 30) {
         if (rand() % 2 == 0) {
@@ -50,13 +191,60 @@ void SpawnSlimes(World& w, std::vector<std::unique_ptr<Entity>>& ents) {
     }
 }
 
-// ç©å®¶è¾“å…¥å¤„ç† (é€»è¾‘ä¿æŒä¸å˜ï¼Œä½†å®ƒæ˜¯è°ƒç”¨ Goods ç³»ç»Ÿæ¥æ‰§è¡Œå…·ä½“æ“ä½œ)
+// ==========================================
+// Íæ¼ÒÊäÈë´¦Àí
+// ==========================================
 void ProcessPlayerInput(Player& player, float dt, World& w, std::vector<std::unique_ptr<Entity>>& entities, MouseState& mouse) {
-    // 0. æ›´æ–°å†·å´
+    // 0. ¸üĞÂÀäÈ´
     if (g_shootCooldown > 0.0f) g_shootCooldown -= dt;
 
-    // 1. åº”ç”¨ç‰©å“è¢«åŠ¨æ•ˆæœ
-    player.speedMultiplier = 1.0f; // æ¯å¸§é‡ç½®
+    // [ĞÂÔö] Èç¹ûÏä×ÓUI´ò¿ª£¬Ö»´¦ÀíUI½»»¥
+    if (g_isChestUIOpen) {
+        if (mouse.leftClicked) {
+            Container* chestContainer = w.GetChestContainer(g_openedChestX, g_openedChestY);
+            if (chestContainer) {
+                HandleChestUIClick(player, chestContainer, mouse.screenX, mouse.screenY);
+            }
+            else {
+                // Ïä×Ó²»´æÔÚÁË£¨±»ÆÆ»µÁË£¿£©£¬¹Ø±ÕUI
+                g_isChestUIOpen = false;
+            }
+        }
+
+        // ESC¹Ø±ÕUI
+        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+            // Èç¹û¹â±êÉÏÓĞÎïÆ·£¬·Å»Ø±³°ü
+            if (player.cursorItem.id != AIR && player.cursorItem.count > 0) {
+                bool placed = false;
+                for (auto& slot : player.inv) {
+                    if (slot.id == player.cursorItem.id) {
+                        slot.count += player.cursorItem.count;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) {
+                    for (auto& slot : player.inv) {
+                        if (slot.id == AIR || slot.count == 0) {
+                            slot = player.cursorItem;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                player.cursorItem = { AIR, 0 };
+            }
+            // ¡¾ÖØÒªĞŞ¸´¡¿¹Ø±Õ±ê¼Ç±ØĞëÔÚifÄÚ
+            g_isChestUIOpen = false;
+        }
+
+        mouse.leftClicked = false;
+        mouse.rightClicked = false;
+        return; // UI´ò¿ªÊ±²»´¦ÀíÓÎÏ·ÊäÈë
+    }
+
+    // 1. Ó¦ÓÃÎïÆ·±»¶¯Ğ§¹û
+    player.speedMultiplier = 1.0f;
     for (auto& slot : player.inv) {
         if (slot.count > 0) {
             Goods* item = GoodsRegistry::Get().Lookup(slot.id);
@@ -66,13 +254,13 @@ void ProcessPlayerInput(Player& player, float dt, World& w, std::vector<std::uni
         }
     }
 
-    // 2. é”®ç›˜ç§»åŠ¨
+    // 2. ¼üÅÌÒÆ¶¯
     float currentSpeed = player.GetCurrentSpeed();
     if (GetAsyncKeyState('A') & 0x8000) player.vel.x -= currentSpeed * dt;
     if (GetAsyncKeyState('D') & 0x8000) player.vel.x += currentSpeed * dt;
     if ((GetAsyncKeyState(VK_SPACE) & 0x8000) && player.grounded) player.vel.y = 28.0f;
 
-    // 3. UI äº¤äº’ (æ»šè½®åˆ‡ç‰©å“)
+    // 3. UI½»»¥ (¹öÂÖÇĞÎïÆ·)
     float uiWidth = 60.0f;
     float slotSize = 40.0f;
     float gap = 5.0f;
@@ -106,7 +294,7 @@ void ProcessPlayerInput(Player& player, float dt, World& w, std::vector<std::uni
     }
     player.UpdateCamera();
 
-    // 4. ä¸–ç•Œäº¤äº’ (è°ƒç”¨ Goods æ–¹æ³•)
+    // 4. ÊÀ½ç½»»¥
     float viewW_pixels = (float)g_clientW - uiWidth;
     float aspect = viewW_pixels / g_clientH;
     float viewH = 60.0f;
@@ -123,11 +311,9 @@ void ProcessPlayerInput(Player& player, float dt, World& w, std::vector<std::uni
         player.hasTarget = (dist < 10.0f);
 
         if (player.hasTarget && !clickedUI) {
-
-            // æ„å»ºä¸Šä¸‹æ–‡ï¼Œä¼ é€’ç»™ç‰©å“
             UseContext ctx{ w, player, entities, player.targetX, player.targetY, mouseWorldX, mouseWorldY };
 
-            // [å·¦é”®] å°è¯•ä½¿ç”¨å½“å‰ç‰©å“
+            // [×ó¼ü] ³¢ÊÔÊ¹ÓÃµ±Ç°ÎïÆ·
             if (mouse.leftClicked) {
                 uint8_t itemID = AIR;
                 if (player.slot < (int)player.inv.size()) itemID = player.inv[player.slot].id;
@@ -141,24 +327,37 @@ void ProcessPlayerInput(Player& player, float dt, World& w, std::vector<std::uni
                 }
             }
 
-            // [å³é”®] å°è¯•ä½¿ç”¨ç‰©å“å³é”®åŠŸèƒ½ï¼Œå¦‚æœæ²¡æœ‰åˆ™æ‰§è¡Œé»˜è®¤æŒ–æ˜
+            // [ÓÒ¼ü] ³¢ÊÔ½»»¥»òÍÚ¾ò
             if (mouse.rightClicked) {
-                uint8_t itemID = AIR;
-                if (player.slot < (int)player.inv.size()) itemID = player.inv[player.slot].id;
+                uint8_t targetBlockID = w.GetBlock(player.targetX, player.targetY);
 
-                Goods* item = GoodsRegistry::Get().Lookup(itemID);
-                bool handled = false;
-                if (item) {
-                    handled = item->OnRightClick(ctx);
+                // [ĞÂÔö] Ê×ÏÈ¼ì²éÄ¿±ê·½¿éÊÇ·ñ¿É½»»¥£¨ÈçÏä×Ó£©
+                Block* targetBlock = BlockRegistry::Get().GetBlock(targetBlockID);
+                bool interacted = false;
+
+                if (targetBlock && targetBlockID != AIR) {
+                    interacted = targetBlock->OnInteract(w, player.targetX, player.targetY, player);
                 }
 
-                // é»˜è®¤æŒ–æ˜é€»è¾‘
-                if (!handled) {
-                    uint8_t old = w.SetBlock(player.targetX, player.targetY, AIR);
-                    if (old != AIR && old != BEDROCK) {
-                        entities.push_back(std::make_unique<Loot>(Vec2(player.targetX + 0.5f, player.targetY + 0.5f), old));
-                        World::CheckAndSpawnFallingSand(player.targetX, player.targetY + 1, w, entities);
-                        w.NotifyBlockBroken(player.targetX, player.targetY);
+                // Èç¹û·½¿éÃ»ÓĞ´¦Àí½»»¥£¬ÔòÖ´ĞĞÎïÆ·µÄÓÒ¼ü¹¦ÄÜ»òÄ¬ÈÏÍÚ¾ò
+                if (!interacted) {
+                    uint8_t itemID = AIR;
+                    if (player.slot < (int)player.inv.size()) itemID = player.inv[player.slot].id;
+
+                    Goods* item = GoodsRegistry::Get().Lookup(itemID);
+                    bool handled = false;
+                    if (item) {
+                        handled = item->OnRightClick(ctx);
+                    }
+
+                    // Ä¬ÈÏÍÚ¾òÂß¼­
+                    if (!handled) {
+                        uint8_t old = w.SetBlock(player.targetX, player.targetY, AIR);
+                        if (old != AIR && old != BEDROCK) {
+                            entities.push_back(std::make_unique<Loot>(Vec2(player.targetX + 0.5f, player.targetY + 0.5f), old));
+                            World::CheckAndSpawnFallingSand(player.targetX, player.targetY + 1, w, entities);
+                            w.NotifyBlockBroken(player.targetX, player.targetY);
+                        }
                     }
                 }
             }
@@ -190,15 +389,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 }
 
 // ==========================================
-// ä¸»å…¥å£
+// Ö÷Èë¿Ú
 // ==========================================
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     WNDCLASSA wc = { CS_OWNDC, WndProc, 0, 0, hInstance, 0, LoadCursor(0, IDC_ARROW), 0, 0, "GLCraft" };
     RegisterClassA(&wc);
-    HWND hWnd = CreateWindowExA(0, "GLCraft", "Minecraft 2D - Refactored OOP", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, INIT_WINDOW_W, INIT_WINDOW_H, 0, 0, hInstance, 0);
+    HWND hWnd = CreateWindowExA(0, "GLCraft", "Minecraft 2D - Chest System", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, INIT_WINDOW_W, INIT_WINDOW_H, 0, 0, hInstance, 0);
 
     g_renderer.Init(hWnd);
-    GoodsRegistry::Get().Init(); // åˆå§‹åŒ–ç‰©å“é€»è¾‘åº“
+
+    // [ĞÂÔö] ³õÊ¼»¯·½¿é×¢²á±í
+    BlockRegistry::Get().Init();
+
+    GoodsRegistry::Get().Init();
 
     RECT rc; GetClientRect(hWnd, &rc);
     g_clientW = rc.right - rc.left; g_clientH = rc.bottom - rc.top;
@@ -231,59 +434,65 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
                 fpsTime = currTime;
             }
 
-            if (GetAsyncKeyState(VK_ESCAPE)) break;
+            // [ĞŞ¸Ä] Ö»ÓĞÔÚUIÎ´´ò¿ªÊ±ESC²ÅÍË³öÓÎÏ·
+            if (!g_isChestUIOpen && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) break;
 
-            // ==========================================
-            // æ ¸å¿ƒé€»è¾‘é‡æ„
-            // ==========================================
-
-            // 1. æ„å»ºæ¸¸æˆåœºæ™¯ä¸Šä¸‹æ–‡ (éœ€åœ¨ Entities.h ä¸­å®šä¹‰ GameScene ç»“æ„ä½“)
+            // 1. ¹¹½¨ÓÎÏ·³¡¾°ÉÏÏÂÎÄ
             GameScene scene{ world, entities, dt };
 
-            // 2. å¤„ç†ç©å®¶è¾“å…¥ (ç§»åŠ¨ã€æ”¾ç½®ã€ç‰©å“ä½¿ç”¨)
+            // 2. ´¦ÀíÍæ¼ÒÊäÈë
             ProcessPlayerInput(player, dt, world, entities, g_mouse);
 
-            // 3. ç©å®¶æ›´æ–° (ç°åœ¨ä¼ å…¥ sceneï¼Œå°½ç®¡ Player å¯èƒ½åªéœ€è¦ World å’Œ dt)
-            player.Update(scene);
+            // 3. Íæ¼Ò¸üĞÂ£¨Ö»ÔÚUIÎ´´ò¿ªÊ±£©
+            if (!g_isChestUIOpen) {
+                player.Update(scene);
+            }
 
-            // 4. å®ä½“æ›´æ–°å¾ªç¯
-            //    ç°åœ¨ main.cpp ä¸å†éœ€è¦çŸ¥é“ "ç®­" æ˜¯ä»€ä¹ˆï¼Œä¹Ÿä¸éœ€è¦çŸ¥é“ "çˆ†ç‚¸" æ˜¯ä»€ä¹ˆã€‚
-            //    æ‰€æœ‰çš„è¡Œä¸ºå¤šæ€éƒ½å°è£…åœ¨ entity->Update(scene) å†…éƒ¨ã€‚
-            for (int i = entities.size() - 1; i >= 0; i--) {
-                Entity* e = entities[i].get();
+            // 4. ÊµÌå¸üĞÂÑ­»·£¨Ö»ÔÚUIÎ´´ò¿ªÊ±£©
+            if (!g_isChestUIOpen) {
+                for (int i = entities.size() - 1; i >= 0; i--) {
+                    Entity* e = entities[i].get();
 
-                // [ç‰¹ä¾‹] æ‰è½ç‰©å¸é™„é€»è¾‘
-                // å› ä¸º Loot éœ€è¦çŸ¥é“ Player çš„ä½ç½®ï¼Œè€Œç›®å‰çš„ GameScene åªåŒ…å« World å’Œ Entitiesã€‚
-                // ä¸ºäº†ä¿æŒç®€å•ä¸ä¿®æ”¹å¤ªå¤šæ–‡ä»¶ï¼Œæˆ‘ä»¬å°†è¿™ä¸ªé€»è¾‘ä¿ç•™åœ¨ mainï¼Œæˆ–è€…å¯ä»¥åœ¨ GameScene åŠ  Player&ã€‚
-                if (e->type == ENT_LOOT) {
-                    Loot* l = (Loot*)e;
-                    float dist = (player.pos - l->pos).Length();
-                    // ç£å¸æ•ˆæœ
-                    if (dist < 5.0f) {
-                        l->vel += (player.pos - l->pos).Normalized() * ((5.0f - dist) * 15.0f) * dt;
+                    if (e->type == ENT_LOOT) {
+                        Loot* l = (Loot*)e;
+                        float dist = (player.pos - l->pos).Length();
+                        if (dist < 5.0f) {
+                            l->vel += (player.pos - l->pos).Normalized() * ((5.0f - dist) * 15.0f) * dt;
+                        }
+                        if (dist < 1.0f) {
+                            player.Collect(l->blockID);
+                            l->active = false;
+                        }
                     }
-                    // æ”¶é›†åˆ¤æ–­
-                    if (dist < 1.0f) {
-                        player.Collect(l->blockID);
-                        l->active = false;
+
+                    if (e->active) {
+                        e->Update(scene);
                     }
-                }
 
-                // [æ ¸å¿ƒ] å®ä½“è‡ªæˆ‘æ›´æ–° (ç‰©ç†ã€AIã€ç¢°æ’ã€ç”Ÿå‘½å‘¨æœŸ)
-                if (e->active) {
-                    e->Update(scene);
-                }
-
-                // æ¸…ç†æ­»äº¡å®ä½“
-                if (!e->active) {
-                    // FallingBlock çš„è½åœ°ç”Ÿæˆé€»è¾‘å·²ç»ç§»å…¥ FallingBlock::Update
-                    // ExplosiveArrow çš„çˆ†ç‚¸ç”Ÿæˆé€»è¾‘å·²ç»ç§»å…¥ ExplosiveArrow::OnHit...
-                    // æ‰€ä»¥è¿™é‡Œåªéœ€è¦ç®€å•ç§»é™¤
-                    entities.erase(entities.begin() + i);
+                    if (!e->active) {
+                        entities.erase(entities.begin() + i);
+                    }
                 }
             }
 
+            // 5. äÖÈ¾
             g_renderer.DrawScene(world, player, entities, fps);
+
+            // [ĞÂÔö] Èç¹ûÏä×ÓUI´ò¿ª£¬»æÖÆÏä×Ó½çÃæ
+            if (g_isChestUIOpen) {
+                Container* chestContainer = world.GetChestContainer(g_openedChestX, g_openedChestY);
+                if (chestContainer) {
+                    g_renderer.DrawChestUI(player, chestContainer, g_mouse.screenX, g_mouse.screenY);
+                }
+                else {
+                    // Ïä×Ó±»ÆÆ»µÁË£¬¹Ø±ÕUI
+                    g_isChestUIOpen = false;
+                }
+            }
+
+            // Í³Ò»½»»»»º³åÇø
+            g_renderer.SwapBuffer();
+
             Sleep(1);
         }
     }

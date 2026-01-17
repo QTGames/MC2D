@@ -2,10 +2,10 @@
 #include "Entities.h"
 #include <cmath>
 
-extern float g_shootCooldown; // 引用全局冷却变量
+extern float g_shootCooldown;
 
 // ==========================================
-// 1. 通用方块物品 (可放置)
+// 1. Generic Block Item (placeable)
 // ==========================================
 class BlockGoods : public Goods {
     uint8_t blockID;
@@ -14,7 +14,7 @@ public:
     uint8_t GetID() const override { return blockID; }
 
     bool OnLeftClick(UseContext& ctx) override {
-        // AABB 碰撞检测：防止把方块放自己脚底卡住
+        // AABB collision detection: prevent placing block where player stands
         bool playerHit = (ctx.targetX >= floor(ctx.player.pos.x - ctx.player.size.x / 2) &&
             ctx.targetX <= floor(ctx.player.pos.x + ctx.player.size.x / 2) &&
             ctx.targetY >= floor(ctx.player.pos.y) &&
@@ -22,29 +22,68 @@ public:
 
         if (!playerHit && !ctx.world.IsSolid(ctx.targetX, ctx.targetY)) {
             ctx.world.SetBlock(ctx.targetX, ctx.targetY, blockID);
-            // 调用 World 的静态物理函数
             World::CheckAndSpawnFallingSand(ctx.targetX, ctx.targetY, ctx.world, ctx.entities);
-            return true; // 消耗一个物品
+
+            // Process any pending loots from block placement (shouldn't happen for normal blocks)
+            ProcessPendingLoots(ctx.world, ctx.entities);
+
+            return true; // Consume one item
+        }
+        return false;
+    }
+
+private:
+    void ProcessPendingLoots(World& w, std::vector<std::unique_ptr<Entity>>& entities) {
+        std::vector<PendingLoot>& pending = w.GetPendingLoots();
+        for (auto& pl : pending) {
+            auto loot = std::make_unique<Loot>(
+                Vec2(pl.x, pl.y),
+                pl.blockID,
+                Vec2(pl.velX, pl.velY)
+            );
+            entities.push_back(std::move(loot));
+        }
+        w.ClearPendingLoots();
+    }
+};
+
+// ==========================================
+// 2. Special Item: Flower (passive speed boost)
+// ==========================================
+class FlowerGoods : public BlockGoods {
+public:
+    FlowerGoods() : BlockGoods(FLOWER) {}
+
+    void OnPassiveUpdate(Player& player) override {
+        player.speedMultiplier *= 1.0f;
+    }
+};
+
+// ==========================================
+// 3. Chest Item (placeable, creates TileEntity on placement)
+// ==========================================
+class ChestGoods : public Goods {
+public:
+    uint8_t GetID() const override { return CHEST; }
+
+    bool OnLeftClick(UseContext& ctx) override {
+        // AABB collision detection
+        bool playerHit = (ctx.targetX >= floor(ctx.player.pos.x - ctx.player.size.x / 2) &&
+            ctx.targetX <= floor(ctx.player.pos.x + ctx.player.size.x / 2) &&
+            ctx.targetY >= floor(ctx.player.pos.y) &&
+            ctx.targetY <= floor(ctx.player.pos.y + ctx.player.size.y));
+
+        if (!playerHit && !ctx.world.IsSolid(ctx.targetX, ctx.targetY)) {
+            // SetBlock will automatically call ChestBlock::OnPlace to create TileEntity
+            ctx.world.SetBlock(ctx.targetX, ctx.targetY, CHEST);
+            return true; // Consume one item
         }
         return false;
     }
 };
 
 // ==========================================
-// 2. 特殊物品：花 (被动加速)
-// ==========================================
-class FlowerGoods : public BlockGoods {
-public:
-    FlowerGoods() : BlockGoods(FLOWER) {}
-
-    // [被动效果] 拥有花时，速度翻倍
-    void OnPassiveUpdate(Player& player) override {
-        player.speedMultiplier *= 1.0f; // 这里的倍率会叠加，所以在每帧开始要重置为1
-    }
-};
-
-// ==========================================
-// 3. 武器：弓 (发射背包里的箭)
+// 4. Weapon: Bow (shoots arrows from inventory)
 // ==========================================
 class BowGoods : public Goods {
 public:
@@ -65,7 +104,6 @@ public:
             int slotIdx = ammoSlots[rand() % ammoSlots.size()];
             uint8_t ammoID = ctx.player.inv[slotIdx].id;
 
-            // 扣除弹药
             ctx.player.inv[slotIdx].count--;
 
             Vec2 origin = ctx.player.pos + Vec2(0, ctx.player.size.y * 0.2f);
@@ -73,7 +111,6 @@ public:
             Vec2 dir = (target - origin).Normalized();
             Vec2 velocity = dir * 40.0f;
 
-            // [核心修改] 根据弹药类型，生成不同的实体类
             if (ammoID == EXPLOSIVE_ARROW) {
                 ctx.entities.push_back(std::make_unique<ExplosiveArrow>(origin, velocity));
             }
@@ -89,32 +126,32 @@ public:
 };
 
 // ==========================================
-// 4. 武器：爆炸箭 (如果直接拿在手里用)
+// 5. Weapon: Arrow (only used as ammo)
 // ==========================================
-// 这里我们定义它 OnLeftClick 啥都不做 (return false)，只作为弹药
-// 如果你想让它能手扔，可以在这里写逻辑
 class ArrowGoods : public Goods {
     uint8_t id;
 public:
     ArrowGoods(uint8_t _id) : id(_id) {}
     uint8_t GetID() const override { return id; }
 
-    // 箭直接拿手里点左键无效，必须用弓射
     bool OnLeftClick(UseContext& ctx) override { return false; }
 };
 
 // ==========================================
-// 注册表初始化
+// Registry Initialization
 // ==========================================
 void GoodsRegistry::Init() {
-    // 注册所有方块
+    // Register all blocks
     auto RegBlock = [&](uint8_t id) { Register(id, std::make_shared<BlockGoods>(id)); };
     RegBlock(DIRT); RegBlock(STONE); RegBlock(LOG); RegBlock(LEAVES);
     RegBlock(SAND); RegBlock(SNOW); RegBlock(GRASS); RegBlock(BEDROCK);
 
-    // 注册特殊物品
+    // Register special items
     Register(FLOWER, std::make_shared<FlowerGoods>());
     Register(BOW, std::make_shared<BowGoods>());
     Register(ARROW, std::make_shared<ArrowGoods>(ARROW));
     Register(EXPLOSIVE_ARROW, std::make_shared<ArrowGoods>(EXPLOSIVE_ARROW));
+
+    // Register chest
+    Register(CHEST, std::make_shared<ChestGoods>());
 }
